@@ -19,7 +19,7 @@ The matched full-validation fixed Gaussian and no-spatial-bias conditions are st
 
 Source: the pasted run log and its `BASELINE_SUMMARY`. The log reports the run directory as `/content/drive/MyDrive/NACLIP-results/guided/ade20k_guided_full_tau0p33_temp0p10_20261118T055542868887Z`, with an adjacent Markdown report and log on Drive.
 
-## ADE20K overlap-calibration paired full validation
+## ADE20K overlap-calibration paired pilot
 
 On the full ADE20K validation set, overlap-disagreement calibration produced nearly unchanged aggregate scores relative to standard sliding-window merging. Both conditions evaluated the same 2,000 image IDs (seed 42), with guided spatial bias ($\tau=0.33$, temperature $0.10$) and PAMR disabled. Both summaries were valid and reported no PAMR failures.
 

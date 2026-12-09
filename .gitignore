@@ -7,6 +7,9 @@ other
 .idea
 .DS_Store
 configs/cfg_debug.py
+latex/
+output/
+tmp/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
