@@ -57,3 +57,63 @@ def entropy_guided_bias(gaussian, attention_logits, epsilon=1e-6):
     bias = gaussian.expand(attention_logits.shape[0], -1, -1).clone()
     bias[:, 1:, 1:] *= normalized_entropy.unsqueeze(-1).to(bias.dtype)
     return bias
+
+
+def local_patch_mask(grid, radius, device):
+    """Select non-self patch pairs within the radius, in token order."""
+    rows, cols = grid
+    coordinates = torch.stack(torch.meshgrid(
+        torch.arange(rows, device=device),
+        torch.arange(cols, device=device), indexing='ij'), dim=-1).reshape(-1, 2)
+    squared_distance = (coordinates[:, None] - coordinates[None, :]).square().sum(dim=-1)
+    return (squared_distance > 0) & (squared_distance <= radius ** 2)
+
+
+def patch_cosine_similarity(features):
+    """Compute within-image cosine similarities for the non-CLS tokens."""
+    patches = torch.nn.functional.normalize(features[1:].transpose(0, 1).float(), dim=-1)
+    return torch.bmm(patches, patches.transpose(1, 2)).clamp(-1, 1)
+
+
+def amplify_gaussian_bias(gaussian, features, neighborhood):
+    """Add G * max(cosine, 0) to nearby non-self patch pairs."""
+    similarity = patch_cosine_similarity(features).clamp_min(0)
+    extra = gaussian[:, 1:, 1:].float() * similarity.masked_fill(~neighborhood, 0)
+    bias = gaussian.expand(features.shape[1], -1, -1).clone()
+    bias[:, 1:, 1:] = (gaussian[:, 1:, 1:] + extra).to(bias.dtype)
+    return bias
+
+
+def redistribute_local_attention(attention, features, neighborhood):
+    """Redistribute each head's local attention, preserving its local mass.
+
+    Attention is [batch*heads, tokens, tokens], flattened batch first.
+    Features are raw penultimate-block outputs [tokens, batch, width].
+    Index zero is CLS in both tensors. Perform normalization in float32.
+    """
+    tokens, batch, _ = features.shape
+    affinity = (patch_cosine_similarity(features) + 1) * 0.5
+
+    grouped = attention.reshape(batch, -1, tokens, tokens)
+    original = grouped[:, :, 1:, 1:].float()
+    local = original.masked_fill(~neighborhood, 0)
+    mass = local.sum(dim=-1, keepdim=True)
+    weighted = local * affinity.unsqueeze(1)
+    denominator = weighted.sum(dim=-1, keepdim=True)
+    has_weight = denominator > 0
+    safe_denominator = torch.where(has_weight, denominator, 1.0)
+    result = grouped.clone()
+    result[:, :, 1:, 1:] = torch.where(
+        neighborhood & has_weight, weighted / safe_denominator * mass, original
+    ).to(attention.dtype)
+    return result.reshape_as(attention)
+
+
+def shared_neighbor_bonus(attention):
+    """Compare outgoing attention profiles after excluding self and CLS."""
+    profiles = attention[:, 1:, 1:].float().clone()
+    profiles.diagonal(dim1=-2, dim2=-1).zero_()
+    profiles = torch.nn.functional.normalize(profiles, dim=-1)
+    similarity = torch.bmm(profiles, profiles.transpose(1, 2)).clamp(0, 1)
+    similarity.diagonal(dim1=-2, dim2=-1).zero_()
+    return torch.nn.functional.pad(similarity.to(attention.dtype), (1, 0, 1, 0))

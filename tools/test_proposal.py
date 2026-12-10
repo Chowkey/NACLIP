@@ -102,6 +102,24 @@ class SpatialBiasTests(unittest.TestCase):
                 addition = feature_guided_bias(gaussian, features, 0.5, 0.1).repeat_interleave(2, dim=0)
             torch.testing.assert_close(actual, (logits + addition).softmax(-1))
 
+    def test_shared_neighbors_match_per_head_cosine_and_keep_cls_and_self_logits(self):
+        model = self.make_model()
+        x = torch.randn(7, 2, 16)
+        layer = model.transformer.resblocks[-1].attn
+        for base_mode, shared_mode in [('none', 'shared_neighbors_kk'), ('fixed', 'shared_neighbors')]:
+            with self.subTest(shared_mode=shared_mode), torch.inference_mode():
+                model.set_params('reduced', 'naclip', 5., base_mode)
+                base = model.custom_attn(layer, x, (2, 3), return_attn=True)
+                profiles = base[:, 1:, 1:].clone()
+                profiles.diagonal(dim1=-2, dim2=-1).zero_()
+                similarities = F.cosine_similarity(profiles[:, :, None], profiles[:, None], dim=-1)
+                similarities.diagonal(dim1=-2, dim2=-1).zero_()
+                bonus = F.pad(similarities, (1, 0, 1, 0))
+                model.set_params('reduced', 'naclip', 5., shared_mode)
+                result = model.custom_attn(layer, x, (2, 3), return_attn=True)
+                torch.testing.assert_close(result, (base.log() + bonus).softmax(-1))
+                self.assertEqual(bool(model.addition_cache), base_mode == 'fixed')
+
     def test_forward_uses_raw_penultimate_features_and_same_pass(self):
         model = self.make_model('guided')
         captured = []

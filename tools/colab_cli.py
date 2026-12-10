@@ -127,11 +127,12 @@ def main():
     parser.add_argument('--stage', choices=['subset', 'full'])
     parser.add_argument('--subset-size', type=int, default=32)
     parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--condition', choices=['fixed', 'guided', 'entropy', 'none', 'upstream'], default='fixed')
+    parser.add_argument('--condition', choices=['fixed', 'guided', 'entropy', 'none', 'upstream', 'shared_neighbors', 'shared_neighbors_kk'], default='shared_neighbors_kk')
+    parser.add_argument('--pamr', choices=['auto', 'off', 'on'], default='auto')
     parser.add_argument('--guidance-tau', type=float)
     parser.add_argument('--guidance-temperature', type=float)
     parser.add_argument('--guidance-epsilon', type=float, default=1e-6)
-    parser.add_argument('--window-calibration', choices=['off', 'disagreement'], default='off')
+    parser.add_argument('--window-calibration', choices=['off', 'disagreement', 'leakage'], default='off')
     parser.add_argument('--window-calibration-strength', type=float, default=0.5)
     parser.add_argument('--window-confidence-power', type=float, default=1.0)
     parser.add_argument('--patch-phase-ensemble', choices=['off', 'two', 'four'], default='off')
@@ -193,6 +194,7 @@ def main():
                        '--data-root', args.data_root, '--work-dir', args.work_dir,
                        '--subset-size', str(args.subset_size), '--seed', str(args.seed),
                        '--condition', args.condition, '--guidance-epsilon', str(args.guidance_epsilon),
+                       '--pamr', args.pamr,
                        '--window-calibration', args.window_calibration,
                        '--window-calibration-strength', str(args.window_calibration_strength),
                        '--window-confidence-power', str(args.window_confidence_power),

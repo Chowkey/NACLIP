@@ -10,7 +10,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .spatial_bias import entropy_guided_bias, feature_guided_bias, validate_guidance
+from .spatial_bias import (amplify_gaussian_bias, entropy_guided_bias, feature_guided_bias,
+                           local_patch_mask, redistribute_local_attention, shared_neighbor_bonus,
+                           validate_guidance)
 
 
 class LayerNorm(nn.LayerNorm):
@@ -88,6 +90,7 @@ class VisionTransformer(nn.Module):
         self.guidance_temperature = 1.0
         self.guidance_epsilon = 1e-6
         self.addition_cache = dict()
+        self.neighborhood_cache = {}
 
     # nonly: Neighbourhood Only, kk: KK-Similarity, csa: SCLIP, vanilla: CLIP
     def set_params(self, arch, attn_strategy, gaussian_std, spatial_bias='fixed',
@@ -96,8 +99,9 @@ class VisionTransformer(nn.Module):
         assert attn_strategy in ['naclip', 'nonly', 'kk', 'csa', 'vanilla']
         assert attn_strategy != 'csa' or arch == 'vanilla'
         assert gaussian_std > 0 or attn_strategy not in ['naclip', 'nonly']
-        if spatial_bias not in ['fixed', 'guided', 'entropy', 'none']:
-            raise ValueError('spatial_bias must be fixed, guided, entropy, or none')
+        if spatial_bias not in ('fixed', 'guided', 'entropy', 'none', 'redistributed', 'amplified',
+                                'shared_neighbors', 'shared_neighbors_kk'):
+            raise ValueError('unknown spatial_bias: ' + str(spatial_bias))
         if spatial_bias != 'fixed' and attn_strategy != 'naclip':
             raise ValueError('non-fixed spatial bias requires naclip key-key attention')
         validate_guidance(guidance_tau, guidance_temperature, guidance_epsilon)
@@ -107,6 +111,7 @@ class VisionTransformer(nn.Module):
         self.guidance_temperature = guidance_temperature
         self.guidance_epsilon = guidance_epsilon
         self.addition_cache.clear()
+        self.neighborhood_cache.clear()
 
     def forward(self, x: torch.Tensor, return_all=False):
         B, nc, w, h = x.shape
@@ -128,7 +133,7 @@ class VisionTransformer(nn.Module):
         x = x.permute(1, 0, 2)  # NLD -> LND
         for blk in self.transformer.resblocks[:-1]:
             x = blk(x)
-        guidance_features = x if self.spatial_bias == 'guided' else None
+        guidance_features = x if self.spatial_bias in ('guided', 'redistributed', 'amplified') else None
         blk = self.transformer.resblocks[-1]
         if self.arch == 'vanilla':  # If attn_strategy is also 'vanilla', custom_attn acts the same as vanilla CLIP attn
             x = x + self.custom_attn(blk.attn, blk.ln_1(x), n_patches, guidance_features=guidance_features)
@@ -206,20 +211,32 @@ class VisionTransformer(nn.Module):
         v = v.contiguous().view(-1, bsz * num_heads, head_dim).transpose(0, 1)
 
         if self.attn_strategy in ['naclip', 'nonly']:
-            cache_key = (n_patches, x.device, x.dtype)
-            addition = self.addition_cache.get(cache_key)
-            if addition is None:
-                window_size = [side * 2 - 1 for side in n_patches]
-                window = VisionTransformer.gaussian_window(*window_size, std=self.gaussian_std)
-                addition = VisionTransformer.get_attention_addition(*n_patches, window).unsqueeze(0).to(x.dtype).to(x.device)
-                self.addition_cache[cache_key] = addition
+            gaussian_free = self.attn_strategy == 'naclip' and self.spatial_bias in (
+                'none', 'shared_neighbors_kk')
+            if gaussian_free:
+                addition = 0
+            else:
+                cache_key = (n_patches, x.device, x.dtype)
+                addition = self.addition_cache.get(cache_key)
+                if addition is None:
+                    window_size = [side * 2 - 1 for side in n_patches]
+                    window = VisionTransformer.gaussian_window(*window_size, std=self.gaussian_std)
+                    addition = VisionTransformer.get_attention_addition(*n_patches, window).unsqueeze(0).to(x.dtype).to(x.device)
+                    self.addition_cache[cache_key] = addition
+
+            if self.spatial_bias in ('redistributed', 'amplified'):
+                if guidance_features is None:
+                    raise ValueError(f'{self.spatial_bias} attention requires penultimate-block features')
+                mask_key = (n_patches, x.device)
+                neighborhood = self.neighborhood_cache.get(mask_key)
+                if neighborhood is None:
+                    neighborhood = local_patch_mask(n_patches, self.gaussian_std, x.device)
+                    self.neighborhood_cache[mask_key] = neighborhood
 
             if self.attn_strategy == 'naclip':
                 attn_weights = torch.bmm(k, k.transpose(1, 2)) * scale
                 omega = addition
-                if self.spatial_bias == 'none':
-                    omega = 0
-                elif self.spatial_bias == 'guided':
+                if self.spatial_bias == 'guided':
                     if guidance_features is None:
                         raise ValueError('guided bias requires penultimate-block features')
                     omega = feature_guided_bias(
@@ -230,6 +247,9 @@ class VisionTransformer(nn.Module):
                     omega = omega.repeat_interleave(num_heads, dim=0)
                 elif self.spatial_bias == 'entropy':
                     omega = entropy_guided_bias(addition, attn_weights)
+                elif self.spatial_bias == 'amplified':
+                    omega = amplify_gaussian_bias(addition, guidance_features, neighborhood)
+                    omega = omega.repeat_interleave(num_heads, dim=0)
             elif self.attn_strategy == 'nonly':
                 attn_weights = torch.zeros((num_heads, num_tokens, num_tokens)).to(x.dtype).to(x.device)
                 omega = addition * (scale * torch.einsum('hop,hPO->hpP', q.norm(dim=2).unsqueeze(1), k.norm(dim=2).unsqueeze(2)).mean().item())
@@ -237,7 +257,12 @@ class VisionTransformer(nn.Module):
                 raise NotImplemented
 
             attn_weights += omega
+            if self.spatial_bias in ('shared_neighbors', 'shared_neighbors_kk'):
+                attn_weights = attn_weights + shared_neighbor_bonus(attn_weights.softmax(dim=-1))
             attn_weights = F.softmax(attn_weights, dim=-1)
+            if self.spatial_bias == 'redistributed':
+                attn_weights = redistribute_local_attention(
+                    attn_weights, guidance_features, neighborhood)
 
         elif self.attn_strategy == 'csa':
             q_attn = torch.bmm(q, q.transpose(1, 2)) * scale

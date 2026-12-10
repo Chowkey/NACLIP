@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -36,7 +37,7 @@ def main():
     labels[:, 0, :] = 255
     records = {}
     with torch.inference_mode():
-        for condition in ['fixed', 'guided', 'none']:
+        for condition in ['shared_neighbors_kk', 'none', 'shared_neighbors', 'fixed', 'guided', 'entropy', 'redistributed', 'amplified']:
             # Test parameters only; these are not calibrated research settings.
             model.net.visual.set_params('reduced', 'naclip', 5., condition, 0.5, 0.1)
             sample = SegDataSample(metainfo=dict(ori_shape=(224, 224), img_shape=(224, 224),
@@ -59,6 +60,36 @@ def main():
                 assert 0 <= metrics['localization/' + name] <= 100
             records[condition] = {key: float(value) for key, value in metrics.items()}
             print(f'PROPOSAL_SMOKE {condition}: passed', flush=True)
+        # Multiple overlapping crops, including a final off-grid origin.
+        model.net.visual.set_params('reduced', 'naclip', 5., 'fixed')
+        test_input = torch.randn(1, 3, 256, 353, device='cuda')
+        # Replay identical frozen logits for the exact no-op check. Independent
+        # half-precision CUDA forwards can differ slightly on the same input.
+        encode = model.forward_feature
+        cached = {}
+
+        def replay(crop):
+            key = crop.data_ptr()
+            if key not in cached:
+                cached[key] = encode(crop)
+            return cached[key]
+
+        with patch.object(model, 'forward_feature', side_effect=replay):
+            original = model.forward_slide(test_input)
+        repeat = model.forward_slide(test_input)
+        print('Fixed baseline max absolute repeat difference:', float((repeat-original).abs().max()))
+        model.window_calibration = 'leakage'
+        model.window_calibration_strength = 0.
+        with patch.object(model, 'forward_feature', side_effect=list(cached.values())) as reused:
+            torch.testing.assert_close(model.forward_slide(test_input), original, atol=0, rtol=0)
+            assert reused.call_count == len(cached)
+        model.window_calibration_strength = .5
+        with patch.object(model, 'forward_feature', side_effect=list(cached.values())):
+            corrected = model.forward_slide(test_input)
+        assert corrected.shape == original.shape and torch.isfinite(corrected).all()
+        assert (corrected <= original + 1e-6).all()
+        records['leakage'] = {'changed_scores': int((corrected != original).sum())}
+        print(f'CONTEXT_SMOKE leakage: {records["leakage"]}', flush=True)
     Path('/content/proposal-smoke.json').write_text(json.dumps(records, indent=2))
     print('All conditions passed real CLIP inference and MMSeg boundary/IoU integration.')
     print('Synthetic scores are not accuracy measurements. Saved /content/proposal-smoke.json')

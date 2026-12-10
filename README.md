@@ -1,115 +1,58 @@
-# NACLIP: Training-Free Open-Vocabulary Semantic Segmentation
+# Shared-neighbor attention for semantic segmentation
 
-[![arXiv](https://img.shields.io/badge/arXiv-2404.08181-b31b1b.svg)](https://arxiv.org/abs/2404.08181)
+This project extends NACLIP for training-free, open-vocabulary segmentation. The main method, **KK+S**, starts with CLIP's final-layer key–key logits for each attention head. It takes the softmax, removes the CLS row and column, and zeros each patch's self-weight. The cosine similarity between pairs of these attention profiles is added to the original logits before the final softmax. **KK** is the matched key–key control. Both use CLIP ViT-B/16 and disable PAMR.
 
-<div align="center">
-<img src="./.assets/naclip-illustration.png" width="25%">
-<p></p>
-</div>
+## Run in Colab
 
-This repository contains the code for our **WACV 2025** paper, [Pay Attention to Your Neighbours: Training-Free Open-Vocabulary Semantic Segmentation](https://arxiv.org/abs/2404.08181).
- 
-> **Abstract:** Despite the significant progress in deep learning for dense visual recognition problems, such as semantic segmentation, traditional methods are constrained by fixed class sets. Meanwhile, vision-language foundation models, such as CLIP, have showcased remarkable effectiveness in numerous zero-shot image-level tasks, owing to their robust generalizability. Recently, a body of work has investigated utilizing these models in open-vocabulary semantic segmentation (OVSS). However, existing approaches often rely on impractical supervised pre-training or access to additional pre-trained networks. In this work, we propose a strong baseline for training-free OVSS, termed Neighbour-Aware CLIP (NACLIP), representing a straightforward adaptation of CLIP tailored for this scenario. Our method enforces localization of patches in the self-attention of CLIP's vision transformer which, despite being crucial for dense prediction tasks, has been overlooked in the OVSS literature. By incorporating design choices favouring segmentation, our approach significantly improves performance without requiring additional data, auxiliary pre-trained networks, or extensive hyperparameter tuning, making it highly practical for real-world applications. Experiments are performed on 8 popular semantic segmentation benchmarks, yielding state-of-the-art performance on most scenarios.
+1. Extract the submission ZIP and open [colab_naclip.ipynb](colab_naclip.ipynb) in Google Colab. Select a GPU runtime.
+2. Upload the original ZIP when prompted. Run the setup and dataset cells. The notebook downloads the pinned validation split unless you give it a prepared dataset directory.
+3. Choose **Both (KK vs KK+S)**, **KK only**, or **KK+S only**, then run the evaluation cell. Start with the default 32-image subset. Choose **full** and run the paired comparison once for PC59 and once for ADE20K to reproduce the main table.
 
+The notebook can save to Google Drive. See the [Colab guide](COLAB.md) for paths and terminal commands.
 
-## &#x1F3AC; Getting Started
+## Run evaluation from a terminal
 
-### &#x1F4E6; Requirements
+From the repository root on a GPU environment with the project dependencies installed, set `DATA_ROOT` to the PC59 validation directory and run:
 
-For local Ubuntu development with GPU execution on Google Colab, see
-[the Colab workflow](COLAB.md) and [user guide](user_guide.md). The CLI syncs
-local source directly; the VS Code extension notebook clones committed and pushed
-source from `Chowkey/NACLIP`. Both cover remote dependency setup and evaluation;
-the user guide explains connections, file browsing, and downloading results.
-
-To run NACLIP, please install the following packages. We used `Python 3.9` in our experiments.
-
-```
-pip install torch==1.10.1+cu111 torchvision==0.11.2+cu111 -f https://download.pytorch.org/whl/cu111/torch_stable.html
-pip install openmim
-mim install mmcv==2.0.1 mmengine==0.8.4 mmsegmentation==1.1.1
-pip install ftfy regex numpy==1.26 yapf==0.40.1
+```bash
+python tools/run_comparison.py --dataset pc59 --data-root "$DATA_ROOT" \
+  --output-dir runs --stage subset --subset-size 32
 ```
 
+For ADE20K, use `--dataset ade20k` and its own data root. For the report's Gaussian ablation, add `--pair gaussian` to compare fixed Gaussian attention (KK+G) against KK+G+S. Each pair uses the same seed and image IDs. For a single run, use `tools/run_baseline.py`, which defaults to `shared_neighbors_kk`. Pass `--condition none` for KK, `fixed` for KK+G, or `shared_neighbors` for KK+G+S.
 
-### &#x1F5C2; Datasets
-We include the listed dataset configurations in this repo, following [SCLIP](https://github.com/wangf3014/SCLIP): PASCAL VOC (with and without the background category), PASCAL Context (with and without the background category), Cityscapes, ADE20k, COCO-Stuff164k, and COCO-Object.
+Each comparison creates a timestamped directory with `comparison.json`, summaries, logs, the resolved configs, and the evaluated image IDs. Subset runs also export masks to `predictions/` and image/ground-truth/prediction panels to `comparisons/`.
 
-Please follow the [MMSeg data preparation document](https://github.com/open-mmlab/mmsegmentation/blob/main/docs/en/user_guides/2_dataset_prepare.md) to download and pre-process the datasets. The COCO-Object dataset can be converted from COCO-Stuff164k by executing the following command:
+## Visualize attention and segmentation
 
-```
-python ./datasets/cvt_coco_object.py PATH_TO_COCO_STUFF164K -o PATH_TO_COCO_OBJECT
-```
-
-**Remember to modify the dataset paths (`data_root`) in the config files in** `./configs/`.
-
-
-## &#x1F9EA; Evaluation
-To evaluate our approach on a single benchmark, run the following command:
-```
-python eval.py --config ./configs/cfg_{benchmark_name}.py
+```bash
+python -m tools.visualization.attention --dataset pc59 --data-root "$DATA_ROOT" \
+  --images '2008_001745:person' --output-dir runs/pc59-visualization
 ```
 
-You can also do the evaluation on all the benchmarks using the `test_all.sh` script, whose general syntax is:
-```
-bash test_all.sh {arch} {attn} {gaussian_std} {pamr} {gpu} {log_path}
-```
-Values of `reduced` for `{arch}`, and `naclip` for `{attn}` represent our method.
-For example, to reproduce the main results, run:
-```
-bash test_all.sh reduced naclip 5 on {gpu} {log_path}
-```
+This renders paired attention maps and segmentation overlays for the specified images. Use comma-separated `image_id:class` pairs for multiple images. Add `--pair gaussian` to visualize the Gaussian ablation. For ADE20K, use IDs and class names from its validation split and [class list](configs/cls_ade20k.txt).
 
+## Source layout
 
-### &#x1F4CA; Results
+| Path | Purpose |
+| --- | --- |
+| [clip/model.py](clip/model.py), [clip/spatial_bias.py](clip/spatial_bias.py) | Final-layer attention and the shared-neighbor similarity bonus |
+| [naclip.py](naclip.py), [configs/](configs/) | Segmentation model, text prompts, sliding-window inference, and dataset configs |
+| [tools/run_comparison.py](tools/run_comparison.py), [tools/run_baseline.py](tools/run_baseline.py) | Paired evaluation and single-condition evaluation |
+| [tools/visualization/](tools/visualization/) | Attention plots, segmentation overlays, and subset prediction exports |
+| [tools/download_validation.py](tools/download_validation.py) | Download the pinned validation splits used by the notebook |
 
-With the default setup in this repo, the following results (mIoU) should be achieved:
+## Reported results
 
-<table>
-<thead>
-  <tr>
-    <th>VOC21</th>
-    <th>PC60</th>
-    <th>COCO Obj</th>
-    <th>VOC20</th>
-    <th>Cityscapes</th>
-    <th>PC59</th>
-    <th>ADE20K</th>
-    <th>COCO Stuff</th>
-    <th>Avg</th>
-  </tr>
-</thead>
-<tbody>
-  <tr>
-    <td>64.07</td>
-    <td>34.99</td>
-    <td>36.19</td>
-    <td>83.03</td>
-    <td>38.27</td>
-    <td>38.35</td>
-    <td>19.05</td>
-    <td>25.69</td>
-    <td>42.46</td>
-  </tr>
-</tbody>
-</table>
+The report's main full-validation comparison used seed 42, reduced CLIP ViT-B/16, and PAMR disabled. Changes are in percentage points.
 
+| Validation split | Images | KK mIoU (%) | KK+S mIoU (%) | mIoU change | Boundary accuracy change | Interior accuracy change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PASCAL Context-59 | 5,105 | 35.29 | 35.56 | +0.27 | +0.2478 | +0.2697 |
+| ADE20K-150 | 2,000 | 17.40 | 17.60 | +0.20 | +0.2744 | +0.3633 |
 
-## &#x1F64F; Acknowledgments
+Boundary accuracy pools valid pixels within three pixels of a class boundary. Interior accuracy pools the remaining valid pixels.
 
-We gratefully thank the authors of [SCLIP](https://github.com/wangf3014/SCLIP), [CLIP](https://github.com/openai/CLIP), and [MMSegmentation](https://github.com/open-mmlab/mmsegmentation), on which our code is based. The illustration is generated using Google Gemini.
+## Upstream attribution
 
-
-## &#x1F4DA; Citation
-
-If you find this project useful, please consider citing:
-
-```bibtex
-@inproceedings{hajimiri2025naclip,
-  title     = {Pay Attention to Your Neighbours: Training-Free Open-Vocabulary Semantic Segmentation},
-  author    = {Hajimiri, Sina and Ben Ayed, Ismail and Dolz, Jose},
-  booktitle = {Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision},
-  year      = {2025},
-  pages     = {5061-5071},
-}
-```
+The segmentation baseline is based on [NACLIP](https://arxiv.org/abs/2404.08181) by Sina Hajimiri, Ismail Ben Ayed, and Jose Dolz (WACV 2025). Its implementation draws on [OpenAI CLIP](https://github.com/openai/CLIP), [SCLIP](https://github.com/wangf3014/SCLIP), and [MMSegmentation](https://github.com/open-mmlab/mmsegmentation). See [LICENSE](LICENSE).

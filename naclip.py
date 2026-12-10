@@ -10,6 +10,7 @@ from mmseg.models.segmentors import BaseSegmentor
 from mmseg.registry import MODELS
 
 import clip
+from clip.context_leakage import correct_overlaps
 from pamr import PAMR
 from prompts.imagenet_template import openai_imagenet_template
 
@@ -32,6 +33,7 @@ class NACLIP(BaseSegmentor):
 
         query_words, self.query_idx = get_cls_idx(name_path)
         self.num_queries = len(query_words)
+        self.num_classes = max(self.query_idx) + 1
         self.query_idx = torch.Tensor(self.query_idx).to(torch.int64).to(device)
 
         query_features = list()
@@ -57,7 +59,13 @@ class NACLIP(BaseSegmentor):
             raise ValueError('window_calibration_strength must be finite and within [0, 1]')
         if not math.isfinite(window_confidence_power) or window_confidence_power <= 0.0:
             raise ValueError('window_confidence_power must be finite and positive')
-        self.window_calibration = bool(window_calibration)
+        # Keep legacy boolean configs and their recorded values compatible.
+        if window_calibration not in (True, False, 'leakage'):
+            raise ValueError('Unknown window calibration mode')
+        if window_calibration == 'leakage':
+            if (isinstance(slide_crop, int) and slide_crop <= 0) or self.net.visual.patch_size != 16:
+                raise ValueError('Context correction requires sliding windows and ViT patch size 16')
+        self.window_calibration = window_calibration
         self.window_calibration_strength = float(window_calibration_strength)
         self.window_confidence_power = float(window_confidence_power)
         if patch_phase_ensemble not in {'off', 'two', 'four'}:
@@ -115,7 +123,9 @@ class NACLIP(BaseSegmentor):
         w_grids = max(w_img - w_crop + w_stride - 1, 0) // w_stride + 1
         preds = img.new_zeros((batch_size, out_channels, h_img, w_img))
         count_mat = img.new_zeros((batch_size, 1, h_img, w_img))
-        if self.window_calibration:
+        disagreement = self.window_calibration is True
+        windows = []
+        if disagreement:
             prob_sum = torch.zeros((batch_size, out_channels, h_img, w_img), device=img.device, dtype=torch.float32)
             confidence_prob_sum = torch.zeros_like(prob_sum)
             confidence_sum = torch.zeros((batch_size, 1, h_img, w_img), device=img.device, dtype=torch.float32)
@@ -130,7 +140,11 @@ class NACLIP(BaseSegmentor):
                 x1 = max(x2 - w_crop, 0)
                 crop_img = img[:, :, y1:y2, x1:x2]
                 crop_seg_logit = self.forward_feature(crop_img)
-                if self.window_calibration:
+                if self.window_calibration == 'leakage' and self.window_calibration_strength:
+                    # Grid centers at 8 + 16*k in full-image coordinates.
+                    samples = crop_seg_logit[:, :, (8-y1) % 16::16, (8-x1) % 16::16]
+                    windows.append((slice(y1, y2), slice(x1, x2), samples.contiguous()))
+                elif disagreement:
                     crop_prob = torch.softmax(crop_seg_logit.float() * self.logit_scale, dim=1)
                     entropy = -(crop_prob * crop_prob.clamp_min(1e-8).log()).sum(dim=1, keepdim=True)
                     log_num_classes = math.log(max(out_channels, 2))
@@ -152,7 +166,9 @@ class NACLIP(BaseSegmentor):
         assert (count_mat == 0).sum() == 0
 
         logits = preds / count_mat
-        if self.window_calibration:
+        if windows:
+            return correct_overlaps(logits, count_mat, windows, self.window_calibration_strength)
+        if disagreement:
             mean_prob = prob_sum / count_mat
             weighted_prob = confidence_prob_sum / confidence_sum.clamp_min(1e-6)
             baseline_prob = torch.softmax(logits.float() * self.logit_scale, dim=1)

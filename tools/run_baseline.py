@@ -19,6 +19,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+def resolve_pamr_steps(condition, pamr):
+    """Keep existing defaults; explicitly enabling PAMR uses upstream's 10 steps."""
+    if pamr == 'auto':
+        return 10 if condition == 'upstream' else 0
+    return 10 if pamr == 'on' else 0
+
+
 def write_json(path, value):
     path = Path(path)
     temporary = path.with_suffix(path.suffix + '.tmp')
@@ -34,18 +41,23 @@ def main():
     parser.add_argument('--work-dir', required=True, type=Path)
     parser.add_argument('--subset-size', type=int, default=32)
     parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--condition', choices=['fixed', 'guided', 'entropy', 'none', 'upstream'], default='fixed',
-                        help='Proposal conditions disable PAMR; upstream retains original PAMR defaults')
+    parser.add_argument('--condition', choices=['fixed', 'guided', 'entropy', 'none', 'upstream', 'redistributed', 'amplified', 'shared_neighbors', 'shared_neighbors_kk'], default='shared_neighbors_kk',
+                        help='Defaults to Gaussian-free shared-neighbor attention (KK+S)')
+    parser.add_argument('--pamr', choices=['auto', 'off', 'on'], default='auto',
+                        help='auto preserves condition defaults; on uses 10 iterations and dilations (8, 16)')
     parser.add_argument('--guidance-tau', type=float)
     parser.add_argument('--guidance-temperature', type=float)
     parser.add_argument('--guidance-epsilon', type=float, default=1e-6)
-    parser.add_argument('--window-calibration', choices=['off', 'disagreement'], default='off',
-                        help='Confidence-weighted overlap correction driven by crop disagreement')
+    parser.add_argument('--window-calibration', choices=['off', 'disagreement', 'leakage'], default='off',
+                        help='disagreement reweights crops; leakage estimates relative offsets')
     parser.add_argument('--window-calibration-strength', type=float, default=0.5)
     parser.add_argument('--window-confidence-power', type=float, default=1.0)
     parser.add_argument('--patch-phase-ensemble', choices=['off', 'two', 'four'], default='off',
                         help='Average logits over canonical and half-patch-shifted image grids')
     args = parser.parse_args()
+    args.data_root = args.data_root.resolve()
+    args.work_dir = args.work_dir.resolve()
+    pamr_steps = resolve_pamr_steps(args.condition, args.pamr)
     if args.condition == 'guided' and (args.guidance_tau is None or args.guidance_temperature is None):
         parser.error('guided requires explicit --guidance-tau and --guidance-temperature')
     if args.guidance_tau is not None and (not math.isfinite(args.guidance_tau) or not -1 <= args.guidance_tau <= 1):
@@ -61,6 +73,8 @@ def main():
         parser.error('--window-confidence-power must be finite and positive')
     if args.window_calibration != 'off' and args.condition == 'upstream':
         parser.error('window calibration requires a proposal condition with PAMR disabled')
+    if args.window_calibration != 'off' and pamr_steps:
+        parser.error('window calibration requires PAMR disabled')
     if args.subset_size < 2:
         parser.error('--subset-size must be at least 2 for timing statistics')
     if not args.data_root.is_dir():
@@ -74,7 +88,6 @@ def main():
     os.environ['MPLBACKEND'] = 'Agg'
 
     import numpy as np
-    from PIL import Image
     import torch
     from mmengine.config import Config
     from mmengine.hooks import Hook
@@ -84,6 +97,7 @@ def main():
     import custom_datasets  # noqa: F401; registers datasets
     import naclip  # noqa: F401; registers the model
     import tools.boundary_metric  # noqa: F401; registers BoundaryAccuracy
+    from tools.visualization.predictions import save_prediction
 
     assert torch.cuda.is_available(), 'GPU runtime required'
     register_all_modules(init_default_scope=True)
@@ -91,13 +105,15 @@ def main():
     cfg = Config.fromfile(str(ROOT / config))
     if args.condition != 'upstream':
         cfg.model.update(arch='reduced', attn_strategy='naclip', gaussian_std=5.,
-                         pamr_steps=0, spatial_bias=args.condition,
+                         pamr_steps=pamr_steps, spatial_bias=args.condition,
                          guidance_tau=args.guidance_tau if args.guidance_tau is not None else 0.,
                          guidance_temperature=args.guidance_temperature if args.guidance_temperature is not None else 1.,
                          guidance_epsilon=args.guidance_epsilon,
-                         window_calibration=args.window_calibration == 'disagreement',
+                         window_calibration={'off': False, 'disagreement': True}.get(args.window_calibration, args.window_calibration),
                          window_calibration_strength=args.window_calibration_strength,
                          window_confidence_power=args.window_confidence_power)
+    # Set both fields explicitly so the saved config records the refinement protocol.
+    cfg.model.update(pamr_steps=pamr_steps, pamr_stride=(8, 16))
     cfg.model.patch_phase_ensemble = args.patch_phase_ensemble
     cfg.test_evaluator = [cfg.test_evaluator,
                           dict(type='BoundaryAccuracy', radius=3, ignore_index=255,
@@ -124,10 +140,11 @@ def main():
     write_json(args.work_dir / 'image_ids.json', [name for name, _ in selected])
     cfg.dump(str(args.work_dir / 'config.py'))
 
-    source_files = ['naclip.py', 'clip/model.py', 'clip/clip.py', 'pamr.py',
+    source_files = ['naclip.py', 'clip/context_leakage.py', 'clip/model.py', 'clip/clip.py', 'pamr.py',
                     'custom_datasets.py', config, 'configs/base_config.py',
                     'prompts/imagenet_template.py', 'tools/run_baseline.py',
-                    'clip/spatial_bias.py', 'tools/boundary_metric.py', 'tools/boundary_metrics.py']
+                    'clip/spatial_bias.py', 'tools/boundary_metric.py', 'tools/boundary_metrics.py',
+                    'tools/visualization/predictions.py']
     source_files += ['configs/cls_ade20k.txt' if args.dataset == 'ade20k' else 'configs/cls_context59.txt']
     versions = subprocess.check_output([sys.executable, '-m', 'pip', 'freeze'], text=True) if subprocess.run([sys.executable, '-m', 'pip', '--version'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 else ''
     # uv-created environments may not contain pip; metadata needs no installer.
@@ -135,6 +152,18 @@ def main():
         from importlib.metadata import distributions
         versions = '\n'.join(sorted(f'{d.metadata["Name"]}=={d.version}' for d in distributions()))
     (args.work_dir / 'packages.txt').write_text(versions)
+    spatial_bias_rules = {
+        'none': 'key-key logits alone with no Gaussian bias',
+        'shared_neighbors_kk': 'key-key logits plus cosine similarity of Gaussian-free key-key attention '
+                               'profiles per head; excludes self and CLS from profiles and bonuses',
+        'shared_neighbors': 'Gaussian plus cosine similarity of fixed-Gaussian attention profiles '
+                            'per head; excludes self and CLS from profiles and bonuses',
+        'entropy': 'per-query normalized entropy of pre-bias key-key attention; excludes CLS; scales the Gaussian',
+        'amplified': 'multiply the Gaussian logit bonus by 1 + max(cosine, 0) within one Gaussian '
+                     'standard deviation; excludes self and CLS',
+        'redistributed': 'post-softmax reweighting by (1 + cosine) / 2 within one Gaussian standard deviation; '
+                         'preserves local attention mass for each head; excludes self and CLS',
+    }
     manifest = dict(dataset=args.dataset, stage=args.stage, condition=args.condition, image_count=len(selected),
                     seed=args.seed, config=config, data_root=str(args.data_root),
                     python=platform.python_version(), torch=torch.__version__,
@@ -145,12 +174,13 @@ def main():
                     boundary_definition='both sides of valid horizontal/vertical class transitions; Euclidean distance <= 3 px on original annotation grid; ignore=255; pooled pixel accuracy in percent',
                     interior_definition='valid pixels outside the same 3-pixel boundary band',
                     guidance_feature_source='raw penultimate visual block output before final-block layer norm; excludes CLS',
-                    spatial_bias_rule=('per-query normalized entropy of pre-bias key-key attention; excludes CLS; scales the Gaussian' if args.condition == 'entropy' else None),
+                    spatial_bias_rule=spatial_bias_rules.get(args.condition),
                     window_calibration=args.window_calibration,
                     window_calibration_strength=args.window_calibration_strength,
                     window_confidence_power=args.window_confidence_power,
                     patch_phase_ensemble=args.patch_phase_ensemble,
-                    proposal_protocol=args.condition != 'upstream')
+                    proposal_protocol=args.condition != 'upstream' and pamr_steps == 0,
+                    pamr_request=args.pamr)
     write_json(args.work_dir / 'manifest.json', manifest)
     timings = []
     pamr_failures = []
@@ -172,27 +202,8 @@ def main():
                 image_id = Path(sample.img_path).stem
                 timings.append(dict(image_id=image_id, test_iteration_seconds=seconds))
                 if args.stage == 'subset':
-                    prediction = sample.pred_sem_seg.data.squeeze(0).cpu().numpy().astype(np.uint8)
-                    folder = args.work_dir / 'predictions'
-                    folder.mkdir(exist_ok=True)
-                    Image.fromarray(prediction).save(folder / f'{image_id}.png')
-                    palette = np.asarray(runner.test_dataloader.dataset.metainfo['palette'], dtype=np.uint8)
-                    with Image.open(sample.img_path) as image:
-                        image = image.convert('RGB')
-                        rgb = np.asarray(image)
-                    colored = palette[prediction]
-                    overlay = Image.fromarray((0.5 * rgb + 0.5 * colored).astype(np.uint8))
-                    gt = sample.gt_sem_seg.data.squeeze(0).cpu().numpy()
-                    gt_color = np.zeros((*gt.shape, 3), dtype=np.uint8)
-                    valid = gt != 255
-                    gt_color[valid] = palette[gt[valid]]
-                    gt_overlay = Image.fromarray((0.5 * rgb + 0.5 * gt_color).astype(np.uint8))
-                    panel = Image.new('RGB', (image.width * 3, image.height))
-                    for i, tile in enumerate([image, gt_overlay, overlay]):
-                        panel.paste(tile, (i * image.width, 0))
-                    views = args.work_dir / 'comparisons'
-                    views.mkdir(exist_ok=True)
-                    panel.save(views / f'{image_id}.jpg', quality=92)
+                    save_prediction(sample, runner.test_dataloader.dataset.metainfo['palette'],
+                                    args.work_dir)
             if (batch_idx + 1) % 25 == 0 or len(timings) == len(selected) or args.stage == 'subset':
                 write_json(args.work_dir / 'progress.json', dict(completed=len(timings), total=len(selected),
                            elapsed_seconds=time.perf_counter() - test_started,
@@ -206,15 +217,16 @@ def main():
     init_seconds = time.perf_counter() - initialized
     runner.register_hook(RecordPredictions(), priority='LOWEST')
     model = runner.model
-    if args.condition != 'upstream' and model.pamr is not None:
-        raise RuntimeError('Proposal conditions require PAMR disabled')
+    actual_pamr_steps = model.pamr.num_iter if model.pamr is not None else 0
+    if actual_pamr_steps != pamr_steps:
+        raise RuntimeError(f'Requested {pamr_steps} PAMR iterations, got {actual_pamr_steps}')
     manifest['resolved_model'] = {name: getattr(model, name) for name in ['logit_scale', 'prob_thd', 'slide_stride', 'slide_crop']}
     manifest['resolved_model'].update(arch=model.net.visual.arch, attn_strategy=model.net.visual.attn_strategy,
                                       gaussian_std=model.net.visual.gaussian_std,
                                       pamr_steps=model.pamr.num_iter if model.pamr is not None else 0,
                                       pamr_dilations=list(model.pamr.aff_m.dilations) if model.pamr is not None else [],
                                       spatial_bias=model.net.visual.spatial_bias,
-                                      spatial_bias_rule=('per-query normalized entropy of pre-bias key-key attention; excludes CLS; scales the Gaussian' if model.net.visual.spatial_bias == 'entropy' else None),
+                                      spatial_bias_rule=spatial_bias_rules.get(model.net.visual.spatial_bias),
                                       guidance_tau=model.net.visual.guidance_tau,
                                       guidance_temperature=model.net.visual.guidance_temperature,
                                       guidance_epsilon=model.net.visual.guidance_epsilon,
