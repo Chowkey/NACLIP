@@ -2,7 +2,7 @@
 
 The submission uses Gaussian-free shared-neighbor attention as its main
 method. Start with `README.md` and `COLAB.md`. The notebook
-`colab_naclip.ipynb` accepts the submission ZIP or a synced runtime checkout.
+`colab_naclip.ipynb` clones GitHub by default and also supports the submission ZIP and a synced runtime checkout.
 The paired runner is `tools/run_comparison.py`. Use the isolated Colab
 environment for GPU checks.
 

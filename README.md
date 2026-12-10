@@ -4,8 +4,8 @@ This project extends NACLIP for training-free, open-vocabulary segmentation. The
 
 ## Run in Colab
 
-1. Extract the submission ZIP and open [colab_naclip.ipynb](colab_naclip.ipynb) in Google Colab. Select a GPU runtime.
-2. Upload the original ZIP when prompted. Run the setup and dataset cells. The notebook downloads the pinned validation split unless you give it a prepared dataset directory.
+1. Open the [notebook in Google Colab](https://colab.research.google.com/github/Chowkey/NACLIP/blob/main/colab_naclip.ipynb) and select a GPU runtime.
+2. Run the source, setup, and dataset cells. By default, the notebook clones the repository's `main` branch. It downloads the pinned validation split unless you give it a prepared dataset directory.
 3. Choose **Both (KK vs KK+S)**, **KK only**, or **KK+S only**, then run the evaluation cell. Start with the default 32-image subset. Choose **full** and run the paired comparison once for PC59 and once for ADE20K to reproduce the main table.
 
 The notebook can save to Google Drive. See the [Colab guide](COLAB.md) for paths and terminal commands.

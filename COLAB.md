@@ -4,7 +4,9 @@ Open [colab_naclip.ipynb](colab_naclip.ipynb) in Colab or in VS Code with a Cola
 
 ## Source and dependencies
 
-In the notebook, keep `SOURCE_MODE = 'upload'` and upload the submission ZIP. If you already synced the working tree to `/content/NACLIP`, set `SOURCE_MODE = 'synced'`. Run the setup cell to install the isolated model environment at `/content/naclip-env`. It uses Python 3.10, PyTorch 2.0.1 with CUDA 11.8, MMCV 2.0.1, MMEngine 0.8.4, and MMSegmentation 1.1.1.
+The default `SOURCE_MODE = 'github'` clones the `main` branch into a fresh checkout on Colab. Choose `upload` to run the source from the submission ZIP, or `synced` to use a working tree already copied to `/content/NACLIP`.
+
+Run the setup cell to install the isolated model environment at `/content/naclip-env`. It uses Python 3.10, PyTorch 2.0.1 with CUDA 11.8, MMCV 2.0.1, MMEngine 0.8.4, and MMSegmentation 1.1.1.
 
 ## Validation data
 
@@ -15,7 +17,7 @@ The notebook can download either pinned validation split. To reuse prepared data
 | PASCAL Context-59 (`pc59`) | 5,105 | `JPEGImages/`, `SegmentationClassContext/`, `ImageSets/SegmentationContext/val.txt` |
 | ADE20K-150 (`ade20k`) | 2,000 | `images/validation/`, `annotations/validation/` |
 
-For a manual download on Colab, run the following from the extracted project directory. Substitute `ade20k` for the other benchmark.
+For a manual download on Colab, run the following from the project directory. Substitute `ade20k` for the other benchmark.
 
 ```bash
 python3 -m pip install huggingface_hub
